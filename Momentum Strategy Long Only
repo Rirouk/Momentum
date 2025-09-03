@@ -1,0 +1,128 @@
+# -*- coding: utf-8 -*-
+"""
+Created on Thu Apr 24 20:19:03 2025
+
+@author: ericl
+"""
+
+import yfinance as yf
+import pandas as pd
+import numpy as np
+import requests
+import matplotlib.pyplot as plt
+
+
+start= pd.to_datetime("2024-02-22")
+end= pd.to_datetime("2025-09-03")
+interval= "1d"
+rf = 0.044
+
+url = 'https://en.wikipedia.org/wiki/List_of_S%26P_500_companies'
+
+headers = {'User-Agent': 'Mozilla/5.0'}
+response = requests.get(url, headers=headers)
+tables = pd.read_html(response.text)[0]
+ISIN_list = tables['Symbol'].tolist()
+dic = dict(zip(ISIN_list, tables['Security'].tolist()))
+
+indice_ref = "^GSPC" #SP500
+
+#%% Retrieve data
+
+data = (yf.download(tickers=ISIN_list, start=start, end=end, interval=interval)["Close"]).bfill().ffill().dropna(axis=1, how='all')
+data.rename(columns=dic, inplace=True)
+
+data_ref = (yf.download(tickers=indice_ref, start=start, end=end, interval=interval)["Close"]).reindex(data.index).ffill().bfill()
+data_ref = data_ref.rename(columns = {'^GSPC': 'SP500'})
+
+#%% Functions
+
+def data_basics(daily_prices):
+    dailyR = daily_prices.pct_change().dropna()
+    r = np.prod(1 + dailyR) - 1
+    var = dailyR.var(ddof=0)
+    st_d = np.sqrt(var)
+    cov_m = dailyR.cov()
+    mu_r = dailyR.mean()
+    DB = pd.DataFrame({"Returns": r, "Variance": var, "Standard Deviation": st_d, "Mean return": mu_r})
+    return dailyR, DB, cov_m
+
+def portfolio_basics(daily_prices, weights):
+    DB, cov_m = data_basics(daily_prices)
+    r = DB["Returns"]
+    r_P = np.sum(weights * r)
+    var_P = weights.T @ cov_m @ weights
+    st_d_P = np.sqrt(var_P)
+    PB = pd.DataFrame({"Portfolio Return": r_P, "Portfolio Variance": var_P, "Portfolio Standard Deviation": st_d_P}, index=[0])
+    return PB
+
+def indicators(daily_prices, weights, benchmark, rf):
+    PB = portfolio_basics(daily_prices, weights)
+    r_P = PB["Portfolio Return"]
+    st_d_P = PB["Portfolio Standard Deviation"]
+    returns_P = (daily_prices.pct_change().dropna() * weights).sum(axis=1)
+    returns_ref = benchmark.pct_change().dropna().iloc[:,0]
+    beta = np.cov(returns_P, returns_ref)[0, 1] /returns_ref.var(ddof=0)
+    sharpe = (r_P - rf) / st_d_P
+    treynor = (r_P - rf) / beta
+    CAPM = rf + beta * ((np.prod(1 + returns_ref) - 1) - rf)
+    IND = pd.DataFrame({"Beta": beta, "Sharpe Ratio": sharpe, "Treynor Ratio": treynor, "CAPM": CAPM}, index=[0])
+    return IND
+
+def negative_sharpe_ratio(weights, daily_prices, rf):
+    PB = portfolio_basics(daily_prices, weights)
+    r_P = PB["Portfolio Return"]
+    st_d_P = PB["Portfolio Standard Deviation"]
+    sharpe = (r_P - rf) / st_d_P
+    return -sharpe
+
+def maximized_sharpe_ratio(weights, daily_prices, rf):
+    PB = portfolio_basics(daily_prices, weights)
+    r_P = PB["Portfolio Return"]
+    st_d_P = PB["Portfolio Standard Deviation"]
+    sharpe = (r_P - rf) / st_d_P
+    return sharpe
+
+def momentum(daily_returns):
+    daily_returns = daily_returns.T
+    combined_returns = ((daily_returns + 1) * (daily_returns.shift(1, axis=1) + 1) * (daily_returns.shift(2, axis=1) + 1) - 1).iloc[:, 2:]
+    rank = combined_returns.rank(axis=0, ascending=False, method='first')
+    next_day_return = pd.DataFrame(np.nan, index=rank.index, columns=rank.columns)
+    shifted_dr = daily_returns.shift(-1, axis=1)
+    mask = (rank >= 1) & (rank <= 5)
+    for col in rank.columns[:-1]:
+            next_day_return.loc[mask[col], next_day_return.columns[next_day_return.columns.get_loc(col) + 1]] = shifted_dr.loc[mask[col], col].values
+    perf_momentum = next_day_return.iloc[:, 1:].mean(axis=0).to_frame(name="Momentum Returns")
+    return perf_momentum
+
+def base100(returns_df, initial_value=100):
+    cumulative_returns = (1 + returns_df).cumprod()
+    portfolio_evolution = initial_value * cumulative_returns
+    portfolio_evolution.iloc[0] = initial_value
+    return portfolio_evolution
+
+#%%
+
+daily_returns, data_basics, cov_m = data_basics(data)
+ref_daily_returns =  data_ref.pct_change().dropna()
+
+momentum_returns = momentum(daily_returns)
+comparaison = pd.concat([momentum_returns, ref_daily_returns[3:]], axis=1)
+base_100_portfolio = base100(comparaison.rename(columns = {'Momentum Returns': 'Momentum'}))
+
+momentum_overperform = (base_100_portfolio['Momentum'] > base_100_portfolio['SP500']).sum()*100/len(base_100_portfolio)
+
+#%% Graph
+
+plt.figure(figsize=(12, 6))
+plt.plot(base_100_portfolio.index, base_100_portfolio['Momentum'].values, color='steelblue', linestyle='-', label="Momentum Portfolio")
+plt.plot(base_100_portfolio.index, base_100_portfolio['SP500'].values, color='red', linestyle='-', label="SP500 Portfolio")
+plt.plot([], [], label=f"Days Momentum Portfolio overperform: {momentum_overperform:.3f} %", color='white')
+
+plt.title("Momentum Portfolio VS SP500 Comparison", fontweight='bold')
+plt.xlabel("Date", fontweight='bold')
+plt.ylabel("Portfolio Evolution", fontweight='bold')
+plt.grid(False)
+plt.legend()
+
+plt.show()
